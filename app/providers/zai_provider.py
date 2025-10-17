@@ -46,6 +46,7 @@ class ZAIProvider(BaseProvider):
             settings.THINKING_MODEL: "0727-360B-API",  # GLM-4.5-Thinking
             settings.SEARCH_MODEL: "0727-360B-API",  # GLM-4.5-Search
             settings.AIR_MODEL: "0727-106B-API",  # GLM-4.5-Air
+            settings.GLM_4_5V_MODEL: "glm-4.5v",  # glm-4.5v
         }
     
     def get_supported_models(self) -> List[str]:
@@ -54,7 +55,8 @@ class ZAIProvider(BaseProvider):
             settings.PRIMARY_MODEL,
             settings.THINKING_MODEL,
             settings.SEARCH_MODEL,
-            settings.AIR_MODEL
+            settings.AIR_MODEL,
+            settings.GLM_4_5V_MODEL
         ]
     
     async def get_token(self) -> str:
@@ -119,11 +121,49 @@ class ZAIProvider(BaseProvider):
                 # 处理多模态内容
                 content_parts = []
                 for part in msg.content:
-                    if hasattr(part, 'type') and hasattr(part, 'text'):
+                    # 检查part是否是字典（从HTTP请求解析的）
+                    if isinstance(part, dict):
+                        part_dict = part
+                    else:
+                        # 如果是对象，转换为字典
+                        part_dict = part.model_dump() if hasattr(part, 'model_dump') else part.__dict__
+                    
+                    # 处理文本内容
+                    if part_dict.get("type") == "text" and "text" in part_dict:
+                        content_parts.append({
+                            "type": "text",
+                            "text": part_dict["text"]
+                        })
+                    # 处理图片URL内容（支持base64和http URL）
+                    elif (part_dict.get("type") == "image_url" 
+                          and part_dict.get("image_url", {}).get("url")):
+                        self.logger.debug(f"📷 检测到图片URL内容")
+                        content_parts.append({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": part_dict["image_url"]["url"]
+                            }
+                        })
+                    # 处理文件URL内容（支持txt、pdf等文件格式）
+                    elif (part_dict.get("type") == "file_url" 
+                          and part_dict.get("file_url", {}).get("url")):
+                        self.logger.debug(f"📄 检测到文件URL内容")
+                        content_parts.append({
+                            "type": "file_url",
+                            "file_url": {
+                                "url": part_dict["file_url"]["url"]
+                            }
+                        })
+                    # 兼容旧的属性访问方式
+                    elif hasattr(part, 'type') and hasattr(part, 'text'):
                         content_parts.append({
                             "type": part.type,
                             "text": part.text
                         })
+                    else:
+                        # 保持原有格式，防止丢失数据
+                        content_parts.append(part_dict)
+                
                 messages.append({
                     "role": msg.role,
                     "content": content_parts
@@ -134,6 +174,7 @@ class ZAIProvider(BaseProvider):
         is_thinking = requested_model == settings.THINKING_MODEL
         is_search = requested_model == settings.SEARCH_MODEL
         is_air = requested_model == settings.AIR_MODEL
+        is_glm_4_5v = requested_model == settings.GLM_4_5V_MODEL
         
         # 获取上游模型ID
         upstream_model_id = self.model_mapping.get(requested_model, "0727-360B-API")
@@ -143,6 +184,9 @@ class ZAIProvider(BaseProvider):
         if is_search:
             mcp_servers.append("deep-web-search")
             self.logger.info("🔍 检测到搜索模型，添加 deep-web-search MCP 服务器")
+        elif is_glm_4_5v:
+            # 多模态模型支持图片和文件
+            self.logger.info("🤖 检测到多模态模型 glm-4.5v（支持图片和文件）")
         
         # 构建上游请求体
         chat_id = generate_uuid()
@@ -153,7 +197,7 @@ class ZAIProvider(BaseProvider):
             "messages": messages,
             "params": {},
             "features": {
-                "image_generation": False,
+                "image_generation": is_glm_4_5v,  # 视觉模型启用图像生成
                 "web_search": is_search,
                 "auto_web_search": is_search,
                 "preview_mode": False,
